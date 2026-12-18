@@ -93,7 +93,10 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (e: ChatEve
   }
 }
 
-/** Sends one file with progress (fetch cannot report upload progress). Resolves to the file's record. */
+/** Sends one file to the server and reports progress (0 to 100) while it travels. Resolves to the file's record.
+ *  Uses XMLHttpRequest because fetch cannot report upload progress. The X-Requested-With header proves the request
+ *  comes from this page: the server's csrf() check refuses it otherwise. A 401 means the sign-in has expired, and
+ *  onUnauthorized() shows the sign-in screen. Used by uploadFile() and replaceFile(). */
 function sendFile(url: string, file: File, fields: Record<string, string>, onProgress: (pct: number) => void): Promise<Doc> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -116,7 +119,9 @@ function sendFile(url: string, file: File, fields: Record<string, string>, onPro
   });
 }
 
-/** Adds a NEW file. A file with the same name is kept separately, never overwritten. */
+/** Adds a NEW file. A file with the same name is kept separately, never overwritten.
+ *  Server side: POST /api/documents -> upload() in src/rag/api/server.py. Used by the Add files dialog
+ *  (SourcesPage.tsx) and by files attached in a chat (Chat.tsx). */
 export const uploadFile = (file: File, space: "company" | "personal", onProgress: (pct: number) => void) => sendFile("/api/documents", file, { space }, onProgress);
 
 /** Replaces the content of one existing file (only on explicit request). */

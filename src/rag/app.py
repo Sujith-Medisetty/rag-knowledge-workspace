@@ -724,7 +724,17 @@ def _forget_copies(app: App, meta: DocMeta) -> None:
 
 def index_one(app: App, path: Path, owner_id: str = "",
               trace: StageTrace | None = None, force: bool = False) -> IndexRun:
-    """Index (or refresh) a single file. Used by workers and watchers that react to one change event."""
+    """Index (or refresh) a single file. Used by workers and watchers that react to one change event.
+
+    In the web app, an upload's real work starts here (called by UploadManager._index_marked() in api/uploads.py):
+      1. skip a symlink, or a kind of file that is never indexed;
+      2. _safe_prepare() -> prepare(): read the file (or reuse its saved reading), mask secrets, clean the text and
+         cut it into passages. An error becomes a "Failed" result instead of stopping everything;
+      3. apply() -> writer.sync(): compare the passages with those already indexed, embed only the new ones, and
+         save the result to the search index (Qdrant) and the manifest (store.sqlite);
+      4. close the step tracker with a reason a person can read, for example "the file is identical to the indexed
+         version".
+    Returns an IndexRun: how many passages were kept, added, removed and embedded, and any failure or skip reason."""
     path = Path(path).expanduser()
     run = IndexRun()
     if path.is_symlink():  # an upload must never pull in a file from somewhere else

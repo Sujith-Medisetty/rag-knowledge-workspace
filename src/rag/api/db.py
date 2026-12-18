@@ -53,6 +53,7 @@ CREATE INDEX IF NOT EXISTS chat_use_user ON chat_use(user_id, at);
 
 
 def new_id(prefix: str) -> str:
+    """A short random id whose prefix says what it names: "f_71fd629ea92d" is a file, "r_..." a pipeline run."""
     return f"{prefix}_{secrets.token_hex(6)}"
 
 
@@ -246,7 +247,8 @@ class AppDB:
     # ---------------------------------------------------------------------------------- uploads
     def add_upload(self, upload_id: str, filename: str, stored_path: str, space: str, owner_id: str,
                    size: int) -> dict[str, Any]:
-        """Every upload is a NEW file, even when another file has the same name. Replacing is `replace_upload`."""
+        """Add a new file's record (status "queued"). Every upload is a NEW file, even when another file has the
+        same name. Replacing is `replace_upload`.  Called by: UploadManager.save() in uploads.py."""
         now = time.time()
         self._run("INSERT INTO uploads (id, filename, stored_path, space, owner_id, acl_groups, size, status, note, "
                   "chunks, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -267,6 +269,9 @@ class AppDB:
         self._run("UPDATE uploads SET force_read=? WHERE id=?", (int(on), upload_id))
 
     def set_upload(self, upload_id: str, status: str, note: str = "", chunks: int | None = None) -> None:
+        """Change a file's status and the short note under its name on the Sources page (a progress note such as
+        "Embedding 40 of 120 passages", or why it failed). A file goes queued -> indexing -> ready, skipped or failed.
+        `chunks`: how many passages it has, when known (left as it was when None)."""
         self._run("UPDATE uploads SET status=?, note=?, chunks=COALESCE(?, chunks), updated=? WHERE id=?",
                   (status, note[:500], chunks, time.time(), upload_id))
 
@@ -307,6 +312,9 @@ class AppDB:
     # --------------------------------------------------------------------------------------- runs
     def new_run(self, upload_id: str, filename: str, kind: str, stages: list[dict[str, Any]],
                 user_id: str = "") -> str:
+        """Start a "run": one row per attempt at processing a file, with its list of steps (what the Pipeline page
+        shows) and a status that goes queued -> running -> success, skipped or failed. `user_id`: whose keys pay.
+        Keeps the newest 500 finished runs.  Called by: UploadManager._enqueue() in uploads.py."""
         rid = new_id("r")
         self._run("INSERT INTO runs (id, upload_id, filename, kind, status, stages, created, user_id) "
                   "VALUES (?,?,?,?,?,?,?,?)",
@@ -324,6 +332,8 @@ class AppDB:
 
     def update_run(self, rid: str, *, status: str | None = None, stages: list[dict[str, Any]] | None = None,
                    summary: dict[str, Any] | None = None) -> None:
+        """Save a run's new status, steps or summary. Moving to "running" stamps when it started; a final status
+        (success, failed, skipped) stamps when it finished."""
         now = time.time()
         sets: list[str] = []
         args: list[Any] = []

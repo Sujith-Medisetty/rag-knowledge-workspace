@@ -270,6 +270,11 @@ def create_app(settings: Settings, *, rag: App | None = None, llm: BaseChatModel
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> Any:
+        """Runs once when the server starts (the part before `yield`) and once when it stops (the part after).
+
+        At start it builds the objects every route shares and keeps them in app.state.ctx (routes get them with
+        ctx_of(request)): the database, the settings, the search pipeline, the upload manager, the chat agent.
+        Then it starts the upload worker (mgr.start()). At stop it sends waiting traces, stops the worker, closes."""
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         db = AppDB(settings.data_dir / "app.db")
         db.close_unanswered(INTERRUPTED)  # answers being written when the app last stopped will never arrive
@@ -279,6 +284,7 @@ def create_app(settings: Settings, *, rag: App | None = None, llm: BaseChatModel
         prefs.set_policy(effective)
         built = rag or build_app(effective, deferred=True)  # no shared service keys: each person's own are used
         root = settings.data_dir / "uploads"
+        # saves uploaded files and runs the one background worker that makes them searchable (uploads.py)
         mgr = UploadManager(built, db, root, settings.upload_max_mb, prefs.service_credentials)
         mgr.quota_mb = int(prefs.workspace_value("member_storage_mb"))
         model = llm
@@ -294,7 +300,7 @@ def create_app(settings: Settings, *, rag: App | None = None, llm: BaseChatModel
                             MemoryService(db, load_box(settings.settings_key, settings.data_dir)),
                             EvalJobs(settings, eval_store_path(settings.data_dir)))
         app.state.ctx.tracer.configure(prefs.trace_settings())
-        mgr.start()
+        mgr.start()  # queue again the files left waiting at the last stop, then start the background worker
         try:
             yield
         finally:
@@ -311,6 +317,8 @@ def create_app(settings: Settings, *, rag: App | None = None, llm: BaseChatModel
 
 # ------------------------------------------------------------------------------------ dependencies
 def ctx_of(request: Request) -> Ctx:
+    """The objects every route shares (database, upload manager, settings, agent...), made once at startup by
+    lifespan() in create_app(). Routes call it first: `c = ctx_of(request)`, then use c.db, c.uploads, c.prefs."""
     c: Ctx = request.app.state.ctx
     return c
 
@@ -320,6 +328,12 @@ MUST_CHANGE_OK = ("/api/me", "/api/auth/password", "/api/auth/logout", "/api/aut
 
 
 def current_user(request: Request) -> User:
+    """Who is making this request, read from their signed sign-in cookie. Refuses with 401 "Please sign in." if nobody.
+
+    Routes use it as `user: User = Depends(current_user)`: FastAPI runs it BEFORE the route, and the route runs only
+    if it returns a user. It also refuses a disabled account and a cookie from before "sign out everywhere" or a
+    password change, and (403) allows nothing but choosing a new password while a temporary one is in use.
+    """
     c = ctx_of(request)
     session = auth.read_session(c.secret, request.cookies.get(COOKIE))
     user = c.db.user_by_id(session[0]) if session else None
@@ -341,6 +355,13 @@ def valid_email(email: str) -> bool:
 
 
 def csrf(request: Request) -> None:
+    """Refuse (403) any request that changes something unless it carries the header X-Requested-With: rag-ui.
+
+    Why: another website open in the same browser could make the browser send a request to this app, and the browser
+    would attach the person's sign-in cookie (cross-site request forgery, "CSRF"). Such a request cannot add this
+    custom header; our own page always does (web/src/api.ts). Reads (GET) change nothing and skip the check.
+    Routes use it as `_: None = Depends(csrf)`.
+    """
     if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CSRF_HEADER[0]) != CSRF_HEADER[1]:
         raise HTTPException(403, "Missing X-Requested-With header.")
 
@@ -363,6 +384,7 @@ def user_json(u: User) -> dict[str, Any]:
 
 
 def upload_json(rec: dict[str, Any]) -> dict[str, Any]:
+    """A file's record as the web page receives it. Leaves out where it is stored on the server and who owns it."""
     return {"id": rec["id"], "filename": rec["filename"], "space": rec["space"], "size": rec["size"],
             "status": rec["status"], "note": rec["note"], "chunks": rec["chunks"], "updated": rec["updated"],
             "created": rec["created"],
@@ -735,7 +757,17 @@ def register(api: FastAPI) -> None:
     @api.post("/api/documents", status_code=202)
     def upload(request: Request, file: UploadFile = File(...), space: str = Form("personal"),
                user: User = Depends(current_user), _: None = Depends(csrf)) -> dict[str, Any]:
-        """Always adds a NEW file, even when a file with the same name exists. Use .../replace to change one."""
+        """POST /api/documents: where an upload enters the server. Always adds a NEW file, even when a file with the
+        same name exists. Use .../replace to change one.
+
+        Before this runs, FastAPI has read the form (`file` and `space`), checked the sign-in (current_user) and the
+        X-Requested-With header (csrf). Then the cheapest checks come first, so nothing is written for a refused file:
+          1. only an admin may add a file for everyone ("company"): 403;
+          2. the file type must be one the app reads (UploadManager.check_type): 415;
+          3. the person must have added the keys needed to read and embed it, since it is charged to them: 400.
+        Then UploadManager.save() writes the file and queues it. The reply is 202 Accepted: the file is saved, and
+        the slow part (reading, embedding) happens afterwards in the background, as the Pipeline page shows.
+        Called from: web/src/api.ts uploadFile() -> sendFile().  Next: UploadManager.save() in uploads.py."""
         c = ctx_of(request)
         if space == "company" and not user.is_admin:
             raise HTTPException(403, "Only admins can add files for everyone. Add it as a personal file instead.")

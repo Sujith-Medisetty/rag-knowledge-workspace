@@ -1,5 +1,19 @@
 """Uploads: save safely, index in the background, keep the record in step with what the index really holds.
 
+THE UPLOAD PATH, start to finish (read the functions in this order):
+
+  During the web request (the person waits about a second, then gets "202 Accepted"):
+    server.py upload()       route POST /api/documents: sign-in, permission, file type and key checks
+      -> save()              clean the name, give the file its own folder, write it, add its record ("queued")
+      -> _enqueue()          create the run the Pipeline page shows, put (upload_id, run_id) in the queue
+
+  Afterwards, on the one background "indexer" thread that start() launches when the server starts:
+    _work()                  loop: wait for the next (upload_id, run_id) in the queue
+      -> _index()            load the record; whatever crashes, the file never stays stuck on "indexing"
+      -> _index_marked()     run with the uploader's own keys and live progress notes
+      -> app.index_one()     the real work: read, clean, cut into passages, embed, save to the search index
+    back in _index_marked(): the file becomes "ready", "skipped" or "failed", and the run gets its summary
+
 Shared ("company") files are added by admins and readable by every member; personal files belong to one user.
 Every upload is a NEW file, even when its name matches another file (each lives in its own folder), because names
 are not identities. A file is only ever REPLACED on explicit request (`replace`): the incremental pipeline then
@@ -44,6 +58,12 @@ TABLE_PLAN: Plan = [(st["key"], st["label"]) for b in BLUEPRINT if b["kind"] == 
 
 
 def plan_for(filename: str) -> tuple[str, Plan]:
+    """Which list of steps a file will go through: the table steps for CSV, TSV and Excel, the document steps for
+    everything else. Returns ("table" or "document", the steps).
+
+    Why: the Pipeline page lists every step as "waiting" from the start, so the steps must be known before any work.
+    Called by: _enqueue().
+    """
     table = filename.lower().endswith(TABLES)
     return ("table", TABLE_PLAN) if table else ("document", DOC_PLAN)
 
@@ -51,7 +71,11 @@ BUSY = ("queued", "indexing")  # a file the worker has not finished with
 
 
 class UploadError(Exception):
-    """The upload was refused; the message is meant for the user. `status` is the HTTP code."""
+    """The upload was refused; the message is meant for the user. `status` is the HTTP code.
+
+    Raised by save(), check_type() and the other checks here; the routes in server.py turn it into an HTTP error with
+    the same code and message, which the web page shows next to the file.
+    """
 
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
@@ -59,7 +83,12 @@ class UploadError(Exception):
 
 
 def safe_filename(name: str) -> str:
-    base = _SAFE.sub("_", Path(name.replace("\\", "/")).name).strip(" .")
+    """Turn whatever name the browser sent into a harmless one: no folders, no odd characters, at most 120 characters.
+
+    Why: a name like "../../etc/passwd" must never decide where the file is written.
+    Example: "../my report?.pdf" becomes "my report_.pdf".  Called by: save() and replace().
+    """
+    base =_SAFE.sub("_", Path(name.replace("\\", "/")).name).strip(" .")
     if not base or base in {".", ".."}:
         raise UploadError("the file needs a name")
     return base[:120]
@@ -71,15 +100,28 @@ def tidy(message: str) -> str:
 
 
 def failure_note(exc: Exception) -> str:
-    """What a person reads when their file failed."""
+    """What a person reads when their file failed (shown under the file's name on the Sources page).
+
+    Called by: _index() and _index_marked() when processing a file raises an error.
+    """
     return SEARCH_DB_DOWN if unreachable(exc) else tidy(f"{type(exc).__name__}: {exc}")
 
 
 class UploadManager:
+    """Owns every uploaded file: saves it, queues it, and runs the one background worker that makes it searchable.
+
+    Made once when the server starts (server.py create_app(), in lifespan()), started with start() and stopped with
+    stop() when the server shuts down. The routes reach it as `c.uploads`.
+    """
+
     def __init__(self, app: App, db: AppDB, root: Path, max_mb: int,
                  creds: Callable[[str], Mapping[str, str]]) -> None:
-        """`creds(user_id)`: that person's own service keys. A file is read and embedded with the keys of the person it
-        was uploaded for, never with anyone else's."""
+        """Set up the queue, the worker thread (made here, started by start()) and three folders under `root`:
+        company/ (shared files), personal/<user id>/ (private files) and .incoming/ (files still arriving).
+
+        `app`: the search pipeline (reading, embedding, the search index). `db`: app.db, where every file's record
+        lives. `max_mb`: the largest single file accepted. `creds(user_id)`: that person's own service keys. A file
+        is read and embedded with the keys of the person it was uploaded for, never with anyone else's."""
         self.app, self.db = app, db
         self._creds = creds
         self.quota_mb = 0
@@ -95,8 +137,11 @@ class UploadManager:
     _stopping = False
 
     def start(self) -> None:
-        """After a restart: mark the runs that were going as failed (they cannot resume), queue again every file that
-        was waiting or being indexed, and start the worker."""
+        """Start the background worker, once, when the server starts. Called by: server.py lifespan().
+
+        First, after a restart: mark the runs that were going as failed (they cannot resume) and queue again every
+        file that was waiting or being indexed, so no upload is lost when the server stops. Then start the thread
+        that runs _work()."""
         self.db.fail_unfinished_runs()
         for u in self.db.uploads():
             if u["status"] in BUSY:
@@ -104,6 +149,9 @@ class UploadManager:
         self._thread.start()
 
     def stop(self) -> None:
+        """Stop the worker when the server shuts down. Called by: server.py lifespan().
+
+        `None` in the queue tells _work() to end. It waits up to 30 seconds for the file being processed."""
         self._stopping = True  # the file being indexed finishes; the rest stay queued and resume at the next start
         self._queue.put(None)
         if self._thread.is_alive():
@@ -126,6 +174,15 @@ class UploadManager:
 
     def _enqueue(self, upload_id: str, filename: str, size: int, upload_ms: float | None = None,
                  user_id: str = "", skip_note: str = "resumed after a restart") -> str:
+        """Hand a saved file to the background worker. Returns the new run's id.
+
+        It creates the file's "run" (one row per processing attempt, with every step listed as waiting: that is what
+        the Pipeline page shows), then puts (upload_id, run_id) in the queue and returns at once.
+        `upload_ms`: how long receiving the file took, shown as the first step. None when nothing was uploaded (a
+        restart, a retry): that step is then marked skipped, with `skip_note` as the reason.
+        `user_id`: whose keys will pay for reading and embedding the file.
+        Called by: save(), replace(), retry(), reread(), reindex_all() and start().  Next: _work() picks it up.
+        """
         kind, plan = plan_for(filename)
         trace = StageTrace(plan)
         if upload_ms is not None:
@@ -138,8 +195,13 @@ class UploadManager:
 
     # ------------------------------------------------------------------------------------- save
     def _write(self, dest: Path, filename: str, stream: Any, room: int | None = None) -> int:
-        """Stream the upload into `dest` (size-capped, atomically). Returns the size. `room`: bytes left of the
-        person's storage; the upload stops as soon as it would pass it, so the quota is never overshot."""
+        """Stream the upload into `dest`, 1 MB at a time, and return its size in bytes.
+
+        It writes to a temporary file in .incoming/ and moves it to `dest` only once it is complete, so a half-received
+        or refused file never shows up among the uploads. It stops as soon as the file passes the size limit (413), or
+        `room` (bytes left of the person's storage), so neither is ever overshot. An empty file is refused. The saved
+        file can be read only by the account the server runs as (chmod 600).
+        Called by: save(), replace() and _write_old_excel()."""
         tmp = self.root / ".incoming" / f"{threading.get_ident()}-{filename}"
         size = 0
         try:
@@ -163,6 +225,12 @@ class UploadManager:
 
     @staticmethod
     def check_type(name: str) -> None:
+        """Refuse (415) a type of file the app cannot use, judged by its name, before anything is written.
+
+        Accepted: documents (PDF, Word, PowerPoint, Markdown, text, HTML) and tables (CSV, TSV, Excel). Refused:
+        source code, emails (.eml) and anything else, with a message that lists what is accepted.
+        Called by: server.py upload() (first, so a wrong type is refused before asking for any key), save(), replace().
+        """
         kind, _ = classify(Path(name))
         if kind in ("code_python", "code_other"):
             raise UploadError("Source code files are not accepted: this workspace answers from documents and "
@@ -197,6 +265,7 @@ class UploadManager:
         return size
 
     def _quota_message(self, room: int) -> str:
+        """What a person reads when their storage is full, or when this file does not fit in what is left."""
         if room <= 0:
             return f"You have used your {self.quota_mb} MB of storage. Delete a file first."
         return (f"This file does not fit in your {self.quota_mb} MB of storage ({room / (1024 * 1024):.1f} MB left). "
@@ -204,7 +273,10 @@ class UploadManager:
 
     def _room(self, owner_id: str, freed: int = 0, size: int | None = None) -> int | None:
         """Bytes a personal file of `owner_id` may still take (None: no quota). `freed`: the size of a file the new
-        one replaces. Raises at once when nothing is left, or when the announced `size` cannot fit."""
+        one replaces. Raises at once when nothing is left, or when the announced `size` cannot fit.
+
+        Only personal files count: shared files belong to the workspace. The limit is "Storage for each member's own
+        files" in Settings (admins only; 0 means no limit).  Called by: save() and replace()."""
         if not self.quota_mb or not owner_id:
             return None
         room = self.quota_mb * 1024 * 1024 - self.db.personal_bytes(owner_id) + freed
@@ -213,9 +285,19 @@ class UploadManager:
         return room
 
     def save(self, filename: str, stream: Any, *, space: str, user_id: str, size: int | None = None) -> dict[str, Any]:
-        """Add a NEW file (never replaces another, whatever its name) and queue it for indexing. `size`, when the
-        caller knows it, lets a file that cannot fit the quota be refused before it is read; without it (the upload
-        route) the quota is checked as the file is written."""
+        """Add a NEW file (never replaces another, whatever its name) and queue it for indexing. Returns its record.
+
+        The steps, in order:
+          1. check the space ("company" or "personal") and how much of the person's storage is left;
+          2. clean the name (safe_filename) and check the type (check_type); an old .xls is kept as .xlsx;
+          3. give the file a fresh id and its own folder: uploads/<space>/<user id, if personal>/<id>/<name>;
+          4. make sure that path is still inside the uploads folder (a last guard against tricks in the name);
+          5. write the file (_write), add its record to app.db with status "queued" (db.add_upload);
+          6. queue it for the background worker (_enqueue) and return. Reading and embedding happen later.
+        Its own folder per file is why two files with the same name never overwrite each other.
+        `size`, when the caller knows it, lets a file that cannot fit the quota be refused before it is read; without
+        it (the upload route) the quota is checked as the file is written.
+        Called by: server.py upload() (POST /api/documents).  Next: _enqueue()."""
         if space not in ("company", "personal"):
             raise UploadError("space must be company or personal")
         room = self._room(user_id, size=size) if space == "personal" else None
@@ -424,6 +506,13 @@ class UploadManager:
 
     # ----------------------------------------------------------------------------------- worker
     def _work(self) -> None:
+        """The background worker's loop: take the next (upload_id, run_id) from the queue and process it, forever.
+
+        Runs on the one "indexer" thread that start() launches, so files are processed one at a time, in the order
+        they were queued (one at a time keeps memory, the search database and the API bills under control).
+        `self._queue.get()` waits, using no CPU, until something arrives. `None` (put there by stop()) ends the loop.
+        A crash on one file is logged and the loop goes on with the next. task_done() lets wait_idle() know.
+        Next: _index()."""
         while True:
             item = self._queue.get()
             try:
@@ -436,7 +525,11 @@ class UploadManager:
                 self._queue.task_done()
 
     def _watch(self, trace: StageTrace, upload_id: str) -> Callable[..., None]:
-        """Where slow steps (parsing, embedding) report how far they are: the run's stage and the file's note."""
+        """Where slow steps (parsing, embedding) report how far they are: the run's stage and the file's note.
+
+        Returns a function (the "sink"). _index_marked() installs it with progress.using(), so code deep inside
+        reading and embedding can call progress.report(...) without knowing who listens. Each report updates the
+        run's step (Pipeline page) and the note under the file's name, such as "Embedding 40 of 120 passages"."""
         def sink(stage: str, **detail: Any) -> None:
             trace.progress(stage, **detail)
             live: dict[str, Any] = next((s["detail"] for s in trace.snapshot() if s["key"] == stage), {})
@@ -451,7 +544,14 @@ class UploadManager:
         return sink
 
     def _index(self, upload_id: str, run_id: str) -> None:
-        rec, row = self.db.upload(upload_id), self.db.run(run_id)
+        """Process one queued file, and make sure it never ends up stuck on "indexing".
+
+        Loads the file's record and its run; if either is gone (the file was deleted while it waited), there is
+        nothing to do. Rebuilds the run's step tracker (StageTrace) so each change to a step is saved to app.db at
+        once, where the Pipeline page reads it. A stored file that is missing is marked failed. If anything crashes
+        in _index_marked() outside the indexing itself, the file and its run are marked failed with a readable message.
+        Called by: _work().  Next: _index_marked()."""
+        rec, row =self.db.upload(upload_id), self.db.run(run_id)
         if rec is None or row is None:
             return
         trace = StageTrace([], lambda st: self.db.update_run(run_id, stages=st), initial=row["stages"])
@@ -475,6 +575,20 @@ class UploadManager:
 
     def _index_marked(self, upload_id: str, run_id: str, rec: dict[str, Any], row: dict[str, Any], path: Path,
                       trace: StageTrace) -> None:
+        """Do the real work for one file, then record how it went.
+
+          1. Mark the file "indexing" and its run "running" (the Sources and Pipeline pages show it).
+          2. Call app.index_one(): read, clean, cut into passages, embed, save to the search index. It runs inside
+             credentials.using(...), so the uploader's own Voyage and LlamaParse keys are used (each person pays for
+             their own files), and progress.using(...), so slow steps can post live notes (see _watch()).
+          3. If it raised an error: mark the file and run failed, and stop.
+          4. After a replace, forget the old version's saved reading (_forget_old_parse).
+          5. Record the outcome: "ready" with the number of passages, "skipped" with the reason, or "failed" with the
+             error, plus a summary (passages kept, added, removed, embedded). If the words changed, the file is
+             marked changed, so chat answers that used it earlier can say they may be out of date.
+          6. Check in the background how well the file was read (_check_parse), shown on the Pipeline page.
+        `force` (set by Reread): read the file again even when its content looks unchanged.
+        Called by: _index().  Next: app.index_one()."""
         self.db.set_upload(upload_id, "indexing")
         self.db.update_run(run_id, status="running")
         began = time.perf_counter()

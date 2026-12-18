@@ -60,6 +60,7 @@ function ReplaceDialog({ doc, onClose, onDone }: { doc: Doc | null; onClose: () 
   );
 }
 
+/** The "Add files" dialog on the Sources page: pick or drop files, choose who can see them (admins only), upload. */
 function AddFiles({ open, onClose, me, initial, existing, onDone }: { open: boolean; onClose: () => void; me: Me; initial: File[]; existing: Doc[]; onDone: () => void }) {
   const toast = useToast();
   const isAdmin = me.user.role === "admin";
@@ -77,6 +78,10 @@ function AddFiles({ open, onClose, me, initial, existing, onDone }: { open: bool
     setFiles((f) => [...f, ...picked]);
   };
 
+  /** Uploads every picked file at the same time, each with its own progress bar.
+   *  For each file: uploadFile() in api.ts -> POST /api/documents -> upload() in src/rag/api/server.py.
+   *  A refused file stays in the list with the reason, to fix or remove; the others are done (uploading them again
+   *  would add copies). Reading and embedding then happen on the server: the Pipeline page shows each step. */
   async function start() {
     setBusy(true);
     setPending(files.map((f) => ({ name: f.name, pct: 0 })));
