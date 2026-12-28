@@ -1731,8 +1731,8 @@ correctness) would work on table answers too, but repeat what the judge already 
 
 #### Install and isolation
 
-- Install with `pip install -e ".[ragas]"` (about 470 MB of packages: pandas, pyarrow, scipy, datasets). The extra also
-  installs `rapidfuzz`, which RAGAS needs for writing questions but does not declare.
+- Install with `pip install -e ".[ragas]"` (about 470 MB of packages: pandas, pyarrow, scipy, datasets). RAGAS also
+  needs `rapidfuzz` for writing questions but does not declare it; the app itself installs it (the parse check uses it).
 - `src/rag/eval/ragas_eval.py` runs in **its own process** (`python -m rag.eval.ragas_eval`), started by the Evals page.
   The server never imports RAGAS (checked by a test), so chat and search are not slowed or enlarged.
 
@@ -1991,7 +1991,7 @@ runs lint, types and tests against real Postgres and Qdrant.
 | `library_test.py` | search as the library grows to 500 extra files, and with old drafts (section 13.3) |
 | `dependency_scan.py` | known security holes in the installed libraries (section 12) |
 | `load_test.py` | people chatting at once with the real server, no keys (section 14) |
-| `split_fake_secrets.py`, `make_sample_corpus.py` | sample data for the README quick start |
+| `split_fake_secrets.py`, `make_sample_corpus.py` | sample data for the commands in `docs/REFERENCE.md` |
 
 All that call a model or Voyage spend the owner's keys and need their yes. Results and decisions are recorded in
 `docs/EXPERIMENT-LOG.md`.

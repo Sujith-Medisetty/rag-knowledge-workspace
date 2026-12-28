@@ -3971,6 +3971,7 @@ dependencies = [
     { name = "pypdf" },
     { name = "python-multipart" },
     { name = "qdrant-client" },
+    { name = "rapidfuzz" },
     { name = "uvicorn" },
     { name = "xlrd" },
 ]
@@ -3986,7 +3987,6 @@ dev = [
 ]
 ragas = [
     { name = "ragas" },
-    { name = "rapidfuzz" },
 ]
 
 [package.metadata]
@@ -4020,7 +4020,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "qdrant-client", specifier = ">=1.12" },
     { name = "ragas", marker = "extra == 'ragas'", specifier = ">=0.4.4,<0.5" },
-    { name = "rapidfuzz", marker = "extra == 'ragas'", specifier = ">=3" },
+    { name = "rapidfuzz", specifier = ">=3" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5" },
     { name = "uvicorn", specifier = ">=0.30" },
     { name = "xlrd", specifier = ">=2.0,<3" },
